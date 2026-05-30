@@ -1,0 +1,173 @@
+diff --git a/terminal/terminal-preferences-dialog.c b/terminal/terminal-preferences-dialog.c
+index dd08ed31..bc4ecfea 100644
+--- a/terminal/terminal-preferences-dialog.c
++++ b/terminal/terminal-preferences-dialog.c
+@@ -526,6 +526,24 @@ terminal_preferences_dialog_init (TerminalPreferencesDialog *dialog)
+   gtk_grid_attach (GTK_GRID (grid), button, 1, row, 1, 1);
+   gtk_widget_show (button);
+ 
++  row++;
++  button = gtk_check_button_new_with_mnemonic (_("Allow clipboard write access (OSC 52)"));
++  g_object_bind_property (G_OBJECT (dialog->preferences), "osc-allow-clip-write",
++                          G_OBJECT (button), "active",
++                          G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE);
++  gtk_widget_set_tooltip_text (button, _("Allow applications to write to the clipboard via OSC 52 escape sequences"));
++  gtk_grid_attach (GTK_GRID (grid), button, 0, row, 1, 1);
++  gtk_widget_show (button);
++
++  button = gtk_check_button_new_with_mnemonic (_("Allow clipboard read access (OSC 52)"));
++  g_object_bind_property (G_OBJECT (dialog->preferences), "osc-allow-clip-read",
++                          G_OBJECT (button), "active",
++                          G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE);
++  gtk_widget_set_tooltip_text (button, _("Allow applications to read from the clipboard via OSC 52. This may be a security risk."));
++  gtk_widget_set_halign (button, GTK_ALIGN_END);
++  gtk_grid_attach (GTK_GRID (grid), button, 1, row, 1, 1);
++  gtk_widget_show (button);
++
+ 
+ 
+   /*
+diff --git a/terminal/terminal-preferences.c b/terminal/terminal-preferences.c
+index a165383f..5ddeecb3 100644
+--- a/terminal/terminal-preferences.c
++++ b/terminal/terminal-preferences.c
+@@ -134,6 +134,8 @@ enum
+   PROP_TEXT_BLINK_MODE,
+   PROP_CELL_WIDTH_SCALE,
+   PROP_CELL_HEIGHT_SCALE,
++  PROP_OSC_CLIP_WRITE_ENABLE,
++  PROP_OSC_CLIP_READ_ENABLE,
+   PROP_ENABLE_SIXEL,
+   N_PROPERTIES,
+ };
+@@ -1272,6 +1274,26 @@ terminal_preferences_class_init (TerminalPreferencesClass *klass)
+                          1.0, 2.0, 1.0,
+                          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+ 
++  /**
++   * TerminalPreferences:osc-allow-clip-write:
++   **/
++  preferences_props[PROP_OSC_CLIP_WRITE_ENABLE] =
++      g_param_spec_boolean ("osc-allow-clip-write",
++                           NULL,
++                           "OSCAllowClipWrite",
++                           FALSE,
++                           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
++
++  /**
++   * TerminalPreferences:osc-allow-clip-read:
++   **/
++  preferences_props[PROP_OSC_CLIP_READ_ENABLE] =
++      g_param_spec_boolean ("osc-allow-clip-read",
++                           NULL,
++                           "OSCAllowClipRead",
++                           FALSE,
++                           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
++
+   /**
+    * TerminalPreferences:enable-sixel:
+    **/
+diff --git a/terminal/terminal-screen.c b/terminal/terminal-screen.c
+index 989299d3..64c04bd8 100644
+--- a/terminal/terminal-screen.c
++++ b/terminal/terminal-screen.c
+@@ -172,10 +172,18 @@ terminal_screen_update_kinetic_scrolling (TerminalScreen *screen);
+ static void
+ terminal_screen_update_text_blink_mode (TerminalScreen *screen);
+ static void
++terminal_screen_update_allow_clip_access (TerminalScreen *screen);
++static void
+ terminal_screen_update_title (TerminalScreen *screen);
+ static void
+ terminal_screen_update_word_chars (TerminalScreen *screen);
+ static void
++terminal_screen_vte_write_clipboard (VteTerminal *terminal,
++                                     const gchar *clipboards,
++                                     const gchar *text,
++                                     guint text_size,
++                                     TerminalScreen *screen);
++static void
+ terminal_screen_vte_child_exited (VteTerminal *terminal,
+                                   gint status,
+                                   TerminalScreen *screen);
+@@ -434,6 +442,7 @@ terminal_screen_init (TerminalScreen *screen)
+   terminal_screen_update_scrolling_on_keystroke (screen);
+   terminal_screen_update_kinetic_scrolling (screen);
+   terminal_screen_update_text_blink_mode (screen);
++  terminal_screen_update_allow_clip_access (screen);
+   terminal_screen_update_word_chars (screen);
+   terminal_screen_update_background (screen);
+   terminal_screen_update_colors (screen);
+@@ -724,6 +733,8 @@ terminal_screen_preferences_changed (TerminalPreferences *preferences,
+     terminal_screen_update_kinetic_scrolling (screen);
+   else if (strcmp ("text-blink-mode", name) == 0)
+     terminal_screen_update_text_blink_mode (screen);
++  else if (strncmp ("osc-allow-clip-", name, strlen ("osc-allow-clip-")) == 0)
++    terminal_screen_update_allow_clip_access (screen);
+   else if (strncmp ("title-", name, strlen ("title-")) == 0)
+     terminal_screen_update_title (screen);
+   else if (strcmp ("word-chars", name) == 0)
+@@ -1479,6 +1490,63 @@ terminal_screen_update_text_blink_mode (TerminalScreen *screen)
+ }
+ 
+ 
++static void
++terminal_screen_update_allow_clip_access (TerminalScreen *screen)
++{
++  gboolean allow_write;
++  g_object_get (G_OBJECT (screen->preferences), "osc-allow-clip-write", &allow_write, NULL);
++
++  if (allow_write)
++    {
++      g_signal_connect (G_OBJECT (screen->terminal), "write-clipboard",
++                        G_CALLBACK (terminal_screen_vte_write_clipboard), screen);
++    }
++  else
++    {
++      g_signal_handlers_disconnect_by_func (G_OBJECT (screen->terminal),
++                                            G_CALLBACK (terminal_screen_vte_write_clipboard),
++                                            screen);
++    }
++}
++
++static void
++terminal_screen_vte_write_clipboard (VteTerminal *terminal,
++                                     const gchar *clipboards,
++                                     const gchar *text,
++                                     guint text_size,
++                                     TerminalScreen *screen)
++{
++  g_return_if_fail (VTE_IS_TERMINAL (terminal));
++  g_return_if_fail (TERMINAL_IS_SCREEN (screen));
++
++  if (text == NULL || text_size == 0)
++    {
++      GtkClipboard *clipboard;
++      if (strchr (clipboards, 'c') != NULL)
++        {
++          clipboard = gtk_clipboard_get (GDK_SELECTION_CLIPBOARD);
++          gtk_clipboard_clear (clipboard);
++        }
++      if (strchr (clipboards, 'p') != NULL)
++        {
++          clipboard = gtk_clipboard_get (GDK_SELECTION_PRIMARY);
++          gtk_clipboard_clear (clipboard);
++        }
++      return;
++    }
++
++  if (strchr (clipboards, 'c') != NULL)
++    {
++      GtkClipboard *clipboard = gtk_clipboard_get (GDK_SELECTION_CLIPBOARD);
++      gtk_clipboard_set_text (clipboard, text, text_size);
++    }
++  if (strchr (clipboards, 'p') != NULL)
++    {
++      GtkClipboard *clipboard = gtk_clipboard_get (GDK_SELECTION_PRIMARY);
++      gtk_clipboard_set_text (clipboard, text, text_size);
++    }
++}
++
+ 
+ static void
+ terminal_screen_update_title (TerminalScreen *screen)

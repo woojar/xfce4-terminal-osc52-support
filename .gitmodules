@@ -1,0 +1,6 @@
+[submodule "vte"]
+	path = vte
+	url = https://gitlab.gnome.org/GNOME/vte.git
+[submodule "xfce4-terminal"]
+	path = xfce4-terminal
+	url = https://gitlab.xfce.org/apps/xfce4-terminal.git

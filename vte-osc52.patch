@@ -1,0 +1,169 @@
+diff --git a/src/marshal.list b/src/marshal.list
+index afbc7f4..813441d 100644
+--- a/src/marshal.list
++++ b/src/marshal.list
+@@ -2,4 +2,5 @@ BOOLEAN:POINTER,INT
+ VOID:STRING,BOXED
+ VOID:STRING,UINT
+ VOID:UINT,UINT
++VOID:STRING,POINTER,UINT
+ VOID:ENUM,POINTER
+diff --git a/src/vte.cc b/src/vte.cc
+index 72bd374..cf1c50e 100644
+--- a/src/vte.cc
++++ b/src/vte.cc
+@@ -953,6 +953,13 @@ Terminal::emit_paste_clipboard()
+ 	g_signal_emit(m_terminal, signals[SIGNAL_PASTE_CLIPBOARD], 0);
+ }
+ 
++void
++Terminal::emit_write_clipboard(const char *clipboards, const guchar *text, guint text_size)
++{
++	_vte_debug_print(vte::debug::category::SIGNALS, "Emitting 'write-clipboard'");
++	g_signal_emit(m_terminal, signals[SIGNAL_WRITE_CLIPBOARD], 0, clipboards, text, text_size);
++}
++
+ /* Emit a "hyperlink_hover_uri_changed" signal. */
+ void
+ Terminal::emit_hyperlink_hover_uri_changed(const GdkRectangle *bbox)
+diff --git a/src/vte/vteterminal.h b/src/vte/vteterminal.h
+index 39bd2d8..dea0614 100644
+--- a/src/vte/vteterminal.h
++++ b/src/vte/vteterminal.h
+@@ -133,13 +133,18 @@ struct _VteTerminalClass {
+         void (* termprop_changed)(VteTerminal* terminal,
+                                   char const* prop);
+ 
++        void (*write_clipboard)(VteTerminal* terminal,
++                                const char *clipboards,
++                                const char *text,
++                                guint text_size);
++
+         /* Add new vfuncs just above, and subtract from the padding below. */
+ 
+         /* Padding for future expansion. */
+ #if _VTE_GTK == 3
+-        gpointer _padding[10];
++        gpointer _padding[9];
+ #elif _VTE_GTK == 4
+-        gpointer _padding[13];
++        gpointer _padding[12];
+ #endif /* _VTE_GTK */
+ 
+ // FIXMEgtk4 use class private data instead
+diff --git a/src/vtegtk.cc b/src/vtegtk.cc
+index 0a37ea3..2166520 100644
+--- a/src/vtegtk.cc
++++ b/src/vtegtk.cc
+@@ -1367,6 +1367,7 @@ vte_terminal_class_init(VteTerminalClass *klass)
+ 
+         klass->termprops_changed = vte_terminal_real_termprops_changed;
+         klass->termprop_changed = nullptr;
++        klass->write_clipboard = NULL;
+ 
+         /* GtkScrollable interface properties */
+         g_object_class_override_property (gobject_class, PROP_HADJUSTMENT, "hadjustment");
+@@ -1998,6 +1999,42 @@ vte_terminal_class_init(VteTerminalClass *klass)
+                                    G_OBJECT_CLASS_TYPE(klass),
+                                    g_cclosure_marshal_VOID__VOIDv);
+ 
++        /**
++         * VteTerminal::write-clipboard:
++         * @vteterminal: the object which received the signal
++         * @clipboards: a string describing which clipboard(s) to set
++         * @text (nullable) (array length=text_size) (element-type guint8):
++         *      a string that should be written to the clipboard
++         * @text_size: the length of that string
++         *
++         * Emitted when the terminal receives an OSC 52 (write clipboard) ESC
++         * sequence.
++         *
++         * The clipboards argument contains 0 or more characters from
++         * the set [cpqs0-7]. The letters represent clipboard, primary,
++         * secondary and select respectively; the numbers represent cut-buffers.
++         *
++         * The text argument is decoded from base64. It is unsanitized and
++         * may or may not include a 0 terminator, so always check text_size.
++         *
++         * If text is NULL or empty, the clipboard should be cleared.
++         */
++        signals[SIGNAL_WRITE_CLIPBOARD] =
++                g_signal_new(I_("write-clipboard"),
++                             G_OBJECT_CLASS_TYPE(klass),
++                             G_SIGNAL_RUN_LAST,
++                             G_STRUCT_OFFSET(VteTerminalClass, write_clipboard),
++                             NULL,
++                             NULL,
++                             _vte_marshal_VOID__STRING_POINTER_UINT,
++                             G_TYPE_NONE, 3,
++                             G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
++                             G_TYPE_POINTER,
++                             G_TYPE_UINT);
++        g_signal_set_va_marshaller(signals[SIGNAL_WRITE_CLIPBOARD],
++                                   G_OBJECT_CLASS_TYPE(klass),
++                                   _vte_marshal_VOID__STRING_POINTER_UINTv);
++
+         /**
+          * VteTerminal::termprop-changed:
+          * @vteterminal: the object which received the signal
+diff --git a/src/vtegtk.hh b/src/vtegtk.hh
+index c4e6667..b22c13f 100644
+--- a/src/vtegtk.hh
++++ b/src/vtegtk.hh
+@@ -56,6 +56,7 @@ enum {
+         SIGNAL_TERMPROPS_CHANGED,
+         SIGNAL_TERMPROP_CHANGED,
+         SIGNAL_WINDOW_TITLE_CHANGED,
++        SIGNAL_WRITE_CLIPBOARD,
+         LAST_SIGNAL
+ };
+ extern guint signals[LAST_SIGNAL];
+diff --git a/src/vteinternal.hh b/src/vteinternal.hh
+index 0897200..4338163 100644
+--- a/src/vteinternal.hh
++++ b/src/vteinternal.hh
+@@ -1429,6 +1429,7 @@ public:
+                                 guint rows);
+         void emit_copy_clipboard();
+         void emit_paste_clipboard();
++        void emit_write_clipboard(const char *clipboards, const guchar *text, guint text_size);
+         void emit_hyperlink_hover_uri_changed(const GdkRectangle *bbox);
+ 
+         void hyperlink_invalidate_and_get_bbox(vte::base::Ring::hyperlink_idx_t idx, GdkRectangle *bbox);
+diff --git a/src/vteseq.cc b/src/vteseq.cc
+index becf775..f375c4e 100644
+--- a/src/vteseq.cc
++++ b/src/vteseq.cc
+@@ -7753,6 +7753,24 @@ try
+                 conemu_extension(seq, it, cend);
+                 break;
+ 
++        case VTE_OSC_XTERM_SET_XSELECTION: {
++                auto clipboards = *it;
++                if (clipboards.find_first_not_of("cpqs01234567") != std::string::npos)
++                        break;
++                auto payload = *++it;
++                guchar *decoded = NULL;
++                gsize decoded_len = 0;
++                if (payload.size())
++                {
++                        if (payload[0] == '?')
++                                break;
++                        decoded = g_base64_decode(payload.c_str(), &decoded_len);
++                }
++                emit_write_clipboard(clipboards.c_str(), decoded, decoded_len);
++                g_free(decoded);
++                break;
++        }
++
+         case VTE_OSC_XTERM_SET_ICON_TITLE:
+         case VTE_OSC_XTERM_SET_XPROPERTY:
+         case VTE_OSC_XTERM_SET_COLOR_MOUSE_CURSOR_FG:
+@@ -7763,7 +7781,6 @@ try
+         case VTE_OSC_XTERM_SET_CURSOR_NAME:
+         case VTE_OSC_XTERM_LOGFILE:
+         case VTE_OSC_XTERM_SET_FONT:
+-        case VTE_OSC_XTERM_SET_XSELECTION:
+         case VTE_OSC_XTERM_SET_COLOR_MODE:
+         case VTE_OSC_XTERM_RESET_COLOR_MOUSE_CURSOR_FG:
+         case VTE_OSC_XTERM_RESET_COLOR_MOUSE_CURSOR_BG:
